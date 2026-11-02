@@ -1,0 +1,122 @@
+   nchar(Sys.getenv("NYT_API_KEY"))---
+title: "Week 9 Assignment: NYT Most Popular API"
+author: "Supriya P."
+date: today
+format:
+  html:
+    toc: true
+    code-fold: true
+    theme: flatly
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## Introduction
+
+For this assignment, I used the New York Times Most Popular API to find out which sections produced the most viewed articles on NYTimes.com over the past 30 days.
+
+## The API
+
+**Endpoint:** `https://api.nytimes.com/svc/mostpopular/v2/viewed/{period}.json`
+
+The Most Popular API returns the most emailed, most shared, or most viewed articles on NYTimes.com. I used the most viewed endpoint, which takes one setting, the time period, and accepts 1, 7, or 30 days.
+
+**Request parameters:**
+
+- `period`: 30 (the past 30 days)
+- `api-key`: my NYT API key, read from an environment variable
+
+## Making the Request
+
+```{r}
+library(tidyverse)
+library(httr)
+library(jsonlite)
+library(knitr)
+
+api_key <- Sys.getenv("NYT_API_KEY")
+
+if (api_key == "") {
+  stop("NYT_API_KEY is not set. Add it to your .Renviron file and restart R.")
+}
+
+url <- "https://api.nytimes.com/svc/mostpopular/v2/viewed/30.json"
+
+response <- GET(url, query = list(`api-key` = api_key))
+
+status_code(response)
+```
+
+My API key is stored in my .Renviron file and read with `Sys.getenv()`, so it never appears in the code or on this page. `GET()` sends the request to the NYT, and a status code of 200 means the request worked. I only printed the status code rather than the full response, since the full response would show the request URL, which includes the key.
+
+## Parsing the JSON
+
+```{r}
+raw <- fromJSON(content(response, as = "text", encoding = "UTF-8"))
+
+raw$num_results
+
+glimpse(raw$results)
+```
+
+`content()` pulls the body of the response out as text, and `fromJSON()` turns the JSON into an R list. The articles are stored under `results`, which `fromJSON()` converts into a data frame with one row per article. Several columns are nested, meaning each cell holds a list instead of a single value. These include the subject tags (`des_facet`, `org_facet`, `per_facet`, `geo_facet`) and `media`, which holds information about each article's images.
+
+## Creating a Tidy Data Frame
+
+```{r}
+articles <- raw$results %>%
+  as_tibble() %>%
+  select(title, section, published_date) %>%
+  mutate(
+    section = na_if(section, ""),
+    published_date = as_date(published_date)
+  )
+
+kable(articles, col.names = c("Title", "Section", "Published"))
+```
+
+```{r}
+articles %>%
+  summarize(across(everything(), ~ sum(is.na(.x)))) %>%
+  kable(caption = "Missing values per column")
+```
+
+### Data Cleaning Decisions
+
+- **Nested fields:** I dropped the subject tags and the image data, since they aren't needed to count articles by section. Keeping only the title, section, and publication date gives one simple row per article.
+- **Blank values:** The API uses an empty string instead of a missing value when a field is blank, so I converted any blank sections to `NA` before counting.
+- **Dates:** The publication date comes in as text, so I converted it to a date.
+
+## Analysis
+
+```{r}
+section_counts <- articles %>%
+  count(section, sort = TRUE, name = "articles")
+
+kable(section_counts, col.names = c("Section", "Number of Articles"))
+```
+
+```{r}
+ggplot(section_counts, aes(x = reorder(section, articles), y = articles)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Most Viewed NYT Articles by Section, Past 30 Days",
+    x = NULL, y = "Number of Articles"
+  ) +
+  theme_minimal()
+```
+
+[Write 2 or 3 sentences here after rendering: which section had the most articles on the list, how many, and anything that surprised you. For example, whether one section dominated or the list was spread across many sections.]
+
+## Conclusions
+
+The Most Popular API made it easy to get a ranked list of articles in a single request, and the main cleaning step was pulling a few flat columns out of a response with several nested fields. [Add one sentence summarizing your main finding.]
+
+Since the list only includes about 20 articles from one 30 day window, the results are a snapshot of what Times readers were viewing this month rather than a long term pattern. A next step would be to run the same request every month to see whether the leading sections change over time.
+
+#### AI Citation
+
+Anthropic. (2026). Claude Sonnet 5.5 [Large language model]. https://claude.ai. Accessed October 2026.
