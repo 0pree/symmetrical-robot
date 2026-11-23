@@ -1,0 +1,213 @@
+---
+title: "Analyzing a Commercial Recommender: Criticker"
+author: "Supriya P."
+format:
+  html:
+    toc: true
+    code-fold: true
+    theme: flatly
+execute:
+  warning: false
+  message: false
+---
+
+## Introduction
+
+For this assignment, I chose [Criticker](https://www.criticker.com), a movie rating site that recommends films based on how closely your ratings match other users' ratings. Unlike Netflix or Amazon, Criticker shows its work. Its "How does Criticker work?" page explains the math behind every prediction, which made it a good site to reverse engineer. I've used it to rate a small number of films. Even with that few ratings, its predictions have been in the right ballpark for me.
+
+## How Criticker Works
+
+Based on Criticker's own explanation pages and outside reviews, the system has three main parts.
+
+### 1. Ratings become percentiles
+
+Users rate films on a 0 to 100 scale. Criticker then converts each rating into a percentile within that user's own ratings. A 70 from someone who rates everything low means something very different from a 70 from someone who rates everything high, and percentiles account for that. According to the site, a rating's percentile is the share of the user's other ratings that fall below it, with ties counted as half (Criticker, n.d.-a). Percentiles are only calculated once a user has at least five different ratings.
+
+This is the same idea as **normalizing ratings** in Chapter 9 of *Mining of Massive Datasets*. The chapter subtracts each user's average rating so that harsh and generous raters can be compared fairly (Rajaraman & Ullman, ch. 9, sec. 9.3.1). Criticker does the same thing using percentiles.
+
+### 2. The Taste Compatibility Index (TCI)
+
+For every pair of users, Criticker calculates a **TCI**, which is the average difference between their percentiles on the films they have both rated. A lower TCI means more similar taste (Criticker, n.d.-a). Two users need a minimum share of films in common before a TCI is calculated. Criticker stores each user's top 1,000 matches, or 2,000 for paying sponsors.
+
+This is **user-user collaborative filtering**. Criticker doesn't use anything about the films themselves, such as genre or actors. It only compares users by how they rated the same films. In Chapter 9's terms, it measures the distance between rows of the utility matrix.
+
+### 3. The Probable Score Index (PSI)
+
+To predict how much I'll like a film I haven't seen, Criticker takes my top 10 matches who have rated it, averages their percentiles for that film, and converts the result back into a score on my own rating scale (Criticker, n.d.-a). That predicted score is the **PSI**. At least three of my top matches must have rated a film before a PSI appears. Recommendations are films with a high PSI that I haven't rated yet.
+
+### A small example in R
+
+To check my understanding, I recreated the TCI and PSI steps on a made-up set of four users and six films. "Me" hasn't seen Film 6, so the goal is to predict my rating for it.
+
+```{r}
+library(tidyverse)
+library(knitr)
+
+ratings <- tribble(
+  ~user, ~film, ~rating,
+  "Me", "Film 1", 90, "Me", "Film 2", 70, "Me", "Film 3", 50, "Me", "Film 4", 80, "Me", "Film 5", 40,
+  "Harsh Critic", "Film 1", 60, "Harsh Critic", "Film 2", 40, "Harsh Critic", "Film 3", 20,
+  "Harsh Critic", "Film 4", 50, "Harsh Critic", "Film 6", 55,
+  "Generous Fan", "Film 1", 99, "Generous Fan", "Film 2", 96, "Generous Fan", "Film 3", 94,
+  "Generous Fan", "Film 5", 92, "Generous Fan", "Film 6", 97,
+  "Opposite Taste", "Film 1", 30, "Opposite Taste", "Film 3", 85, "Opposite Taste", "Film 4", 40,
+  "Opposite Taste", "Film 5", 90, "Opposite Taste", "Film 6", 20
+)
+
+ratings %>%
+  pivot_wider(names_from = film, values_from = rating) %>%
+  select(user, sort(names(.)[-1])) %>%
+  kable(caption = "Raw ratings (the utility matrix)")
+```
+
+The Harsh Critic and the Generous Fan rate on very different parts of the scale. Next, each rating is converted to a percentile within that user's own ratings, using Criticker's formula.
+
+```{r}
+percentiles <- ratings %>%
+  group_by(user) %>%
+  mutate(percentile = floor(
+    (map_dbl(rating, ~ sum(rating < .x)) + map_dbl(rating, ~ sum(rating == .x)) / 2) / n() * 100
+  )) %>%
+  ungroup()
+
+percentiles %>%
+  select(-rating) %>%
+  pivot_wider(names_from = film, values_from = percentile) %>%
+  select(user, sort(names(.)[-1])) %>%
+  kable(caption = "Ratings converted to percentiles")
+```
+
+Now the TCI compares my percentiles with each other user's percentiles on the films we've both rated.
+
+```{r}
+my_percentiles <- percentiles %>%
+  filter(user == "Me") %>%
+  select(film, my_percentile = percentile)
+
+tci <- percentiles %>%
+  filter(user != "Me") %>%
+  inner_join(my_percentiles, by = "film") %>%
+  group_by(user) %>%
+  summarize(
+    films_in_common = n(),
+    tci = mean(abs(percentile - my_percentile))
+  ) %>%
+  arrange(tci)
+
+kable(tci, caption = "Taste Compatibility Index (lower = more similar)")
+```
+
+The Generous Fan is my closest match with a TCI of 0, even though their raw scores look nothing like mine. They rank the films in the same order I do. The Opposite Taste user is the furthest away.
+
+Finally, the PSI uses my closest matches who have seen Film 6. Criticker uses the top 10. This example uses the top 2.
+
+```{r}
+closest <- percentiles %>%
+  filter(film == "Film 6") %>%
+  inner_join(tci, by = "user") %>%
+  slice_min(tci, n = 2)
+
+kable(closest %>% select(user, rating, percentile, tci))
+
+avg_percentile <- mean(closest$percentile)
+my_ratings <- ratings %>% filter(user == "Me") %>% pull(rating)
+psi <- quantile(my_ratings, avg_percentile / 100, type = 1)
+
+cat("Average percentile of closest matches:", avg_percentile, "\nPredicted score (PSI) on my scale:", psi)
+```
+
+The Generous Fan gave Film 6 a 97 and the Harsh Critic gave it a 55. Those look like very different opinions. Both scores land at the 70th percentile for them, though. Converted back to my own scale, that predicts I would give Film 6 about an 80. This example showed me why the percentile step matters. Without it, the system would average 97 and 55 and miss that both users liked the film about the same amount.
+
+## Scenario Design
+
+Scenario Design asks three questions: Who are the target users? What are their key goals? How can the site help them accomplish those goals? (Temkin, 2004). Criticker has two groups worth analyzing, so I did it twice.
+
+### For Criticker's users
+
+**Who are the target users?** People who watch a lot of movies and care about finding films that match their personal taste. Many of them don't trust average ratings like IMDb scores, which reflect what the crowd thinks. Criticker also attracts list makers who enjoy rating and ranking what they've watched.
+
+**What are their key goals?**
+
+- Find movies they will actually enjoy without wasting an evening on a bad pick.
+- Discover films outside the usual popular titles.
+- Keep a record of everything they've watched and how much they liked it.
+- Find other people whose taste matches their own.
+
+**How can Criticker help them?**
+
+- Predict a personal score (PSI) for any film, not just an average.
+- Recommend lesser-known films that close matches rated highly. This is the long tail idea from Chapter 9. A small site can still help users find older or niche movies that a streaming homepage would never feature.
+- Make rating quick and easy, since predictions only work after enough ratings.
+- Show why a film was recommended so users can decide whether to trust it.
+
+### For Criticker as an organization
+
+**Who are the target users?** From the company's side, the most important users are the active raters. According to its FAQ, Criticker launched in 2005 with a handful of films and two users. It is still run by a two-person team with no outside funding (Criticker, n.d.-b). Its ratings data is the product. Without active raters, there is nothing to match.
+
+**What are their key goals?**
+
+- Keep users rating films, since every new rating improves the matches for everyone.
+- Earn enough from ads and monthly sponsors to keep the site running.
+- Stand out from much larger sites like IMDb, Letterboxd and Netflix.
+
+**How can the recommender help?**
+
+- Accurate predictions give users a reason to keep rating and to come back.
+- Sponsor perks are tied to the recommender itself. Sponsors get an ad-free site, daily PSI and TCI updates instead of less frequent ones, and twice as many stored matches (Criticker, n.d.-a; n.d.-b).
+- Being open about how predictions work is a selling point that the bigger sites don't offer.
+
+### Do the two scenarios conflict?
+
+Mostly they line up. Better predictions help users and also keep them active, which is what Criticker needs. The one tension is sponsorship. Daily updates are a paid perk, so free users get less current predictions. For a site this small, that seems like a reasonable trade.
+
+## My Experience
+
+I've only rated a small number of films so far. Even so, the predictions have been in the ballpark of what I would actually rate them. What I like most is that it finds films similar to the ones I've enjoyed. Those are often movies I wouldn't have come across on a streaming service.
+
+My main frustration is the rating scale. Choosing a number from 0 to 100 for every film is a lot. I often can't tell the difference between a 72 and a 75, and that makes rating feel like work. The Getting Started page notes that a user can stick to a smaller set of values, like a 1 to 10 scale, and predictions will still adjust (Criticker, n.d.-c). The interface still presents the full 100 point scale, though, so it doesn't feel like a simpler option.
+
+Other users have raised their own concerns. In a 2024 forum thread, two members said their predictions were usually off by 10 to 12 points. They also said the homepage shows only 8 recommendations at a time (Criticker Forum, 2024). Reviews of the site also note that it needs around 50 ratings before matches become useful (ReadWrite, n.d.; TasteRay, n.d.). This is the cold start problem. A new user doesn't have enough ratings to find good matches.
+
+## Recommendations for Improvement
+
+1. **Offer a simpler rating scale.** Let users choose a 5 star or 10 point scale when they sign up. Criticker already converts every rating to a percentile, so the predictions would work the same way. My R example shows that the percentile step does the real work, not the exact number. A smaller scale would make rating faster. More ratings would then mean better matches.
+
+2. **Help new users get started faster.** Instead of random films, show new users well-known films that people tend to disagree about. Those ratings would separate tastes more quickly. Criticker already lets users import ratings from Letterboxd and IMDb. That option could be promoted more on the first screen.
+
+3. **Show how confident each prediction is.** A PSI built from 10 close matches is more reliable than one built from 3 distant matches. Showing a range, such as "72 to 80," or the number of matches behind each score would help users judge it. This would also address the forum complaints about accuracy.
+
+4. **Blend in item-to-item similarity.** Chapter 9 explains that item similarity is often more reliable than user similarity, because films fit into genres more neatly than people do (Rajaraman & Ullman, ch. 9, sec. 9.3.2). Amazon built its recommender on item-to-item matching for this reason (Linden et al., 2003). Criticker could add "because you liked this film" suggestions, especially for new users with few matches. The Netflix Prize was also won by blending several methods instead of relying on one.
+
+5. **Account for taste changing over time.** Chapter 9 notes that the timing of ratings helped in the Netflix Prize. Criticker could give recent ratings more weight than ones from years ago. A forum user also asked for this (Criticker Forum, 2024).
+
+6. **Show more recommendations at once.** A grid of posters with the PSI on each, like a streaming service, would make browsing easier than one film at a time.
+
+## Conclusion
+
+Criticker is a small but clear example of user-user collaborative filtering. It converts ratings to percentiles to adjust for harsh and generous raters. It measures taste similarity with the TCI and predicts personal scores with the PSI. Recreating those steps in R helped me understand why normalization matters. Two users can give the same film very different scores and still agree about it.
+
+Its biggest weaknesses are the cold start problem and how much effort rating takes on a 100 point scale. Both limit how many ratings it collects, and ratings are what the whole system depends on. A simpler scale, a faster start for new users and a confidence range on predictions would make it easier to use. None of these would require changing the core matching method.
+
+## References
+
+Criticker. (n.d.-a). *How does Criticker work?* Retrieved November 2026, from <https://www.criticker.com/explain>
+
+Criticker. (n.d.-b). *Frequently asked questions.* Retrieved November 2026, from <https://games.criticker.com/faq>
+
+Criticker. (n.d.-c). *Tips for getting started at Criticker.* Retrieved November 2026, from <https://games.criticker.com/get-started-with-criticker>
+
+Criticker Forum. (2024, November 18). *Quality and design of recommendations.* <https://criticker.com/forum/viewtopic.php?p=79192>
+
+Linden, G., Smith, B., & York, J. (2003). Amazon.com recommendations: Item-to-item collaborative filtering. *IEEE Internet Computing, 7*(1), 76-80.
+
+Rajaraman, A., & Ullman, J. D. *Mining of massive datasets*, Chapter 9: Recommendation systems.
+
+ReadWrite. (n.d.). *Criticker: Movie recommendations.* <https://readwrite.com/criticker_movie_recommendations/>
+
+TasteRay. (n.d.). *TasteRay vs. Criticker.* <https://www.tasteray.com/compare/tasteray-vs-criticker> (Note: published by a competing service.)
+
+Temkin, B. D. (2004). *Scenario design: A disciplined approach to customer experience.* Forrester Research.
+
+#### AI Citation
+
+Anthropic. (2026). Claude Sonnet 5.5 [Large language model]. https://claude.ai. Accessed November 2026.
