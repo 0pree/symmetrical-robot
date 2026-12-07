@@ -1,0 +1,423 @@
+---
+title: "Project 4: Spam or Ham Document Classification"
+author: "Supriya P."
+format:
+  html:
+    toc: true
+    code-fold: true
+    theme: flatly
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## Introduction
+
+For this project, I built a model that predicts whether an email is spam or ham (not spam). I used the SpamAssassin public corpus which has folders of emails that are already labeled. I used the `easy_ham` folder for ham and the `spam_2` folder for spam. Most of the work below is data preparation: reading the raw files, separating headers from bodies, cleaning the text, and choosing which words to keep. The last part uses the tidymodels framework to train a model and check how well it does on emails it hasn't seen.
+
+## Getting the Data
+
+The corpus is stored as compressed `.tar.bz2` files. R's `untar()` handles both layers of compression in one step so there is no need to unzip anything by hand. 
+
+```{r}
+# If needed, install the packages once in the console:
+# install.packages(c("tidyverse", "tidytext", "tidymodels", "glmnet", "knitr"))
+
+library(tidyverse)
+library(tidytext)
+library(tidymodels)
+library(knitr)
+
+base_url <- "https://spamassassin.apache.org/old/publiccorpus/"
+corpus_files <- c(ham = "20030228_easy_ham.tar.bz2", spam = "20050311_spam_2.tar.bz2")
+
+dir.create("spamham", showWarnings = FALSE)
+
+for (f in corpus_files) {
+  folder <- if (str_detect(f, "ham")) "spamham/easy_ham" else "spamham/spam_2"
+  if (!dir.exists(folder)) {
+    download.file(paste0(base_url, f), f, mode = "wb")
+    untar(f, exdir = "spamham")
+  }
+}
+```
+
+## Reading the Emails into R
+
+Each email is its own plain text file. The folder it sits in is its label. Each folder also has a `cmds` file that isn't an email, so I left that out. Some emails contain characters that aren't valid UTF-8, so I read them as Latin-1, which accepts any byte.
+
+```{r}
+read_folder <- function(folder, label) {
+  files <- list.files(folder, full.names = TRUE)
+  files <- files[basename(files) != "cmds"]
+  tibble(
+    file = basename(files),
+    label = label,
+    raw = map_chr(files, ~ read_file(.x, locale = locale(encoding = "latin1")))
+  )
+}
+
+emails <- bind_rows(
+  read_folder("spamham/easy_ham", "ham"),
+  read_folder("spamham/spam_2", "spam")
+) %>%
+  mutate(id = row_number(), label = factor(label, levels = c("ham", "spam")))
+
+emails %>% count(label) %>% kable(col.names = c("Label", "Emails"))
+```
+
+The data has `r sum(emails$label == "ham")` ham emails and `r sum(emails$label == "spam")` spam emails. Spam is `r round(mean(emails$label == "spam") * 100, 1)`% of the total. If a model guessed "ham" for every email, it would be right `r round(mean(emails$label == "ham") * 100, 1)`% of the time. That is the baseline (the null error rate) the model needs to beat.
+
+## Separating the Header from the Body
+
+Every email starts with a header such as `From:`, `Subject:` and `Received:`. The header ends at the first blank line and the body starts after it. I split each email there.
+
+```{r}
+emails <- emails %>%
+  mutate(
+    split_at = str_locate(raw, "\r?\n\r?\n")[, "start"],
+    header = if_else(is.na(split_at), raw, str_sub(raw, 1, split_at)),
+    body = if_else(is.na(split_at), "", str_sub(raw, split_at + 1))
+  ) %>%
+  select(-split_at)
+```
+
+The header isn't used in the model but it is still useful to look at. I pulled the sender's domain from the `From:` line and the subject line.
+
+```{r}
+emails <- emails %>%
+  mutate(
+    from_line = str_extract(header, "(?im)^From:.*$"),
+    from_domain = str_to_lower(str_extract(from_line, "(?<=@)[A-Za-z0-9.-]+")),
+    subject = str_trim(str_remove(str_extract(header, "(?im)^Subject:.*$"), "(?i)^Subject:"))
+  )
+
+emails %>%
+  filter(!is.na(from_domain)) %>%
+  count(label, from_domain, sort = TRUE) %>%
+  group_by(label) %>%
+  slice_head(n = 5) %>%
+  ungroup() %>%
+  kable(col.names = c("Label", "Sender domain", "Emails"))
+```
+
+The ham emails came from `r n_distinct(na.omit(emails$from_domain[emails$label == "ham"]))` different sender domains and the spam emails came from `r n_distinct(na.omit(emails$from_domain[emails$label == "spam"]))`. The header could help a model but I kept it out. A model that learned these specific domains would mostly be learning where this one corpus came from - not what spam looks like.
+
+## Removing HTML
+
+Some emails are written in HTML so their bodies are full of tags like `<p>` and `<a href=...>`. I counted how many emails contain HTML, then removed the tags and common HTML entities like `&nbsp;`.
+
+```{r}
+emails <- emails %>%
+  mutate(
+    has_html = str_detect(body, "(?i)<html|<body|<p>|<br|<a href"),
+    body_clean = body %>%
+      str_remove_all("(?s)<style.*?</style>") %>%
+      str_remove_all("<[^>]+>") %>%
+      str_replace_all("&[a-zA-Z]+;?|&#[0-9]+;?", " ") %>%
+      str_replace_all("(?i)nbsp", " ")
+  )
+
+emails %>%
+  group_by(label) %>%
+  summarize(pct_with_html = round(mean(has_html) * 100, 1)) %>%
+  kable(col.names = c("Label", "% with HTML"))
+```
+
+`r round(mean(emails$has_html[emails$label == "spam"]) * 100)`% of spam emails contain HTML, compared with `r round(mean(emails$has_html[emails$label == "ham"]) * 100)`% of ham emails. That alone is a useful signal so I kept `has_html` in the table even though the model below uses words only.
+
+## Breaking the Text into Words
+
+I used `unnest_tokens()` to split each body into words. It also makes every word lowercase and drops punctuation. Then I removed:
+
+- **Stop words** like "the" and "and", using tidytext's `stop_words` list.
+- **Anything with a number in it**, like dates, prices and ID codes.
+- **Very short or very long tokens**. Under 3 letters is usually noise and over 20 is usually a link or encoded data.
+
+```{r}
+words <- emails %>%
+  select(id, label, body_clean) %>%
+  unnest_tokens(word, body_clean) %>%
+  filter(
+    !str_detect(word, "[0-9]"),
+    str_length(word) >= 3,
+    str_length(word) <= 20
+  ) %>%
+  anti_join(stop_words, by = "word")
+
+n_distinct(words$word)
+```
+
+## Removing Very Common and Very Rare Words
+
+A word that appears in almost every email can't tell spam from ham. A word that appears in only one or two emails can't help either because the model can't learn a pattern from it. I counted how many emails each word appears in and kept only words that appear in at least 1% and at most 50% of the emails.
+
+```{r}
+n_emails <- nrow(emails)
+
+doc_freq <- words %>%
+  distinct(id, word) %>%
+  count(word, name = "n_docs") %>%
+  mutate(pct_docs = n_docs / n_emails)
+
+keep_words <- doc_freq %>%
+  filter(pct_docs >= 0.01, pct_docs <= 0.50) %>%
+  pull(word)
+
+words_kept <- words %>% filter(word %in% keep_words)
+
+tibble(
+  step = c("Distinct words after cleaning", "Words kept (in 1% to 50% of emails)"),
+  count = c(n_distinct(words$word), length(keep_words))
+) %>%
+  kable(col.names = c("Step", "Count"), format.args = list(big.mark = ","))
+```
+
+This cuts the vocabulary from `r format(n_distinct(words$word), big.mark = ",")` words to `r format(length(keep_words), big.mark = ",")`. That makes the model much faster and drops words that only add noise.
+
+## Words That Stand Out in Spam and Ham
+
+To compare the two groups, I calculated the share of spam emails and the share of ham emails that contain each word. Then I took the log ratio of the two. A positive ratio means the word shows up more in spam and a negative ratio means it shows up more in ham.
+
+```{r}
+word_ratio <- words_kept %>%
+  distinct(id, label, word) %>%
+  count(label, word) %>%
+  pivot_wider(names_from = label, values_from = n, values_fill = 0) %>%
+  mutate(
+    pct_ham = (ham + 1) / (sum(emails$label == "ham") + 1),
+    pct_spam = (spam + 1) / (sum(emails$label == "spam") + 1),
+    log_ratio = log2(pct_spam / pct_ham)
+  )
+
+word_ratio %>%
+  mutate(group = if_else(log_ratio > 0, "More common in spam", "More common in ham")) %>%
+  group_by(group) %>%
+  slice_max(abs(log_ratio), n = 12, with_ties = FALSE) %>%
+  ungroup() %>%
+  ggplot(aes(x = log_ratio, y = reorder(word, log_ratio), fill = group)) +
+  geom_col() +
+  labs(
+    title = "Words That Most Separate Spam from Ham",
+    x = "Log2 ratio (spam share / ham share)", y = NULL, fill = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+I added 1 to each count before dividing so a word that never appears in one group doesn't cause a division by zero.
+
+The spam words are mostly about loans, like "refinance," "mortgage" and "lenders," or about mailing list removal, like "removal" and "subscriber." The ham words are mostly mailing list and website names, like "redhat.com" and "egroups.com." This means the model partly learns where an email came from not just what it says.
+
+## Building the Model Data
+
+tidymodels works with a regular data frame where each row is one observation and each column is a feature. I turned the cleaned words into one column per word, with a 1 if the word appears in that email and a 0 if it doesn't. I added `w_` to the start of every word column, so a word like "function" or "label" can't clash with an R keyword or with my own column names. A few emails have no words left after cleaning, so they get all 0s instead of being dropped.
+
+I also set spam as the first level of the label. yardstick, the tidymodels package for metrics, treats the first level as the "positive" class when it calculates precision and recall, and spam is what the filter is trying to catch.
+
+```{r}
+features <- words_kept %>%
+  distinct(id, word) %>%
+  mutate(word = paste0("w_", word), value = 1) %>%
+  pivot_wider(names_from = word, values_from = value, values_fill = 0)
+
+model_data <- emails %>%
+  select(id, label) %>%
+  mutate(label = factor(label, levels = c("spam", "ham"))) %>%
+  left_join(features, by = "id") %>%
+  mutate(across(starts_with("w_"), ~ replace_na(.x, 0)))
+
+dim(model_data)
+```
+
+## Training and Test Sets
+
+`initial_split()` from rsample splits the emails into a training set (80%) and a test set (20%). `strata = label` keeps the same share of spam in both sets. The model only learns from the training set. The test set stands in for new emails it has never seen.
+
+```{r}
+set.seed(607)
+
+email_split <- initial_split(model_data, prop = 0.8, strata = label)
+train_data <- training(email_split)
+test_data <- testing(email_split)
+
+bind_rows(
+  train_data %>% count(label) %>% mutate(set = "train"),
+  test_data %>% count(label) %>% mutate(set = "test")
+) %>%
+  pivot_wider(names_from = label, values_from = n) %>%
+  kable()
+```
+
+## The Recipe, Model and Workflow
+
+A tidymodels project has three pieces:
+
+- **Recipe:** what goes into the model. The label is the outcome and every word column is a predictor. `update_role()` keeps `id` in the data without using it as a predictor. `step_zv()` drops any word column that is all 0s in the training set, which can happen after the split.
+- **Model specification:** logistic regression using the glmnet engine. With thousands of word columns, ordinary logistic regression would overfit, meaning it would memorize the training emails. glmnet adds a penalty that shrinks unhelpful words to zero. `mixture = 1` makes it a lasso penalty, which can remove words completely. The size of the penalty is left as `tune()`, so it can be chosen in the next step.
+- **Workflow:** bundles the recipe and the model so they always run together.
+
+```{r}
+email_recipe <- recipe(label ~ ., data = train_data) %>%
+  update_role(id, new_role = "id") %>%
+  step_zv(all_predictors())
+
+lasso_spec <- logistic_reg(penalty = tune(), mixture = 1) %>%
+  set_engine("glmnet")
+
+email_wf <- workflow() %>%
+  add_recipe(email_recipe) %>%
+  add_model(lasso_spec)
+
+email_wf
+```
+
+## Choosing the Penalty with Cross-Validation
+
+To choose the penalty, I split the training set into 5 folds. For each of 20 penalty values, the model trains on 4 folds and is scored on the 5th, rotating through all 5. I scored each penalty with ROC AUC, which measures how well the model ranks spam above ham across all cutoffs.
+
+```{r}
+set.seed(607)
+folds <- vfold_cv(train_data, v = 5, strata = label)
+
+penalty_grid <- grid_regular(penalty(), levels = 20)
+
+tune_results <- tune_grid(
+  email_wf,
+  resamples = folds,
+  grid = penalty_grid,
+  metrics = metric_set(roc_auc, accuracy)
+)
+
+autoplot(tune_results)
+
+best_penalty <- select_best(tune_results, metric = "roc_auc")
+best_penalty %>% kable()
+```
+
+## Final Model and Test Results
+
+`finalize_workflow()` plugs the chosen penalty into the workflow. `last_fit()` then trains the model on the whole training set and scores it on the test set in one step. I included `roc_auc` in its metrics. Without a probability metric, `last_fit()` only saves the predicted class, not the predicted probability of spam.
+
+Because most emails are ham, accuracy alone could look good even for a weak model. So I also look at precision and recall, with spam as the positive class:
+
+- **Precision:** of the emails the model called spam, how many really were spam.
+- **Recall:** of the real spam emails, how many the model caught.
+
+For a spam filter, precision matters a lot. A ham email marked as spam (a false positive) could mean someone misses an important message.
+
+```{r}
+final_wf <- finalize_workflow(email_wf, best_penalty)
+
+final_fit <- last_fit(
+  final_wf,
+  email_split,
+  metrics = metric_set(accuracy, precision, recall, f_meas, roc_auc)
+)
+
+test_metrics <- collect_metrics(final_fit) %>%
+  select(.metric, .estimate) %>%
+  bind_rows(tibble(.metric = "null baseline (always ham)", .estimate = mean(test_data$label == "ham"))) %>%
+  mutate(.estimate = round(.estimate, 3))
+
+kable(test_metrics, col.names = c("Metric", "Value"))
+
+test_preds <- collect_predictions(final_fit)
+
+test_preds %>%
+  conf_mat(truth = label, estimate = .pred_class)
+```
+
+```{r}
+conf <- test_preds %>% count(label, .pred_class)
+fp <- conf %>% filter(label == "ham", .pred_class == "spam") %>% pull(n) %>% sum()
+fn <- conf %>% filter(label == "spam", .pred_class == "ham") %>% pull(n) %>% sum()
+```
+
+On the `r nrow(test_data)` test emails, the model's accuracy was `r round(test_metrics$.estimate[test_metrics$.metric == "accuracy"] * 100, 1)`%, compared with `r round(mean(test_data$label == "ham") * 100, 1)`% for always guessing ham. It made `r fp` false positives (ham marked as spam) and `r fn` false negatives (spam that got through).
+
+## Which Words the Model Uses
+
+`extract_fit_parsnip()` pulls the fitted glmnet model out of the workflow, and `tidy()` lists each word's weight. Words the lasso penalty removed have a weight of 0. glmnet predicts the second level of the label, which is ham here. So a positive weight pushes an email toward ham and a negative weight pushes it toward spam.
+
+```{r}
+word_weights <- final_fit %>%
+  extract_fit_parsnip() %>%
+  tidy() %>%
+  filter(term != "(Intercept)", estimate != 0) %>%
+  mutate(word = str_remove(term, "^w_"))
+
+bind_rows(
+  word_weights %>% slice_min(estimate, n = 10) %>% mutate(direction = "Toward spam"),
+  word_weights %>% slice_max(estimate, n = 10) %>% mutate(direction = "Toward ham")
+) %>%
+  mutate(estimate = round(estimate, 2)) %>%
+  select(direction, word, estimate) %>%
+  kable(col.names = c("Direction", "Word", "Weight"))
+```
+
+The model kept `r nrow(word_weights)` of the `r sum(str_detect(names(model_data), "^w_"))` word columns. Some of these words, like "boundary," are leftovers from how emails with attachments are formatted rather than real content, which shows there is still some cleaning that could be done.
+
+### Emails the model got wrong
+
+```{r}
+test_preds %>%
+  mutate(id = model_data$id[.row]) %>%
+  filter(.pred_class != label) %>%
+  left_join(emails %>% select(id, subject), by = "id") %>%
+  transmute(
+    actual = label,
+    predicted = .pred_class,
+    prob_spam = round(.pred_spam, 2),
+    subject = str_trunc(subject, 60)
+  ) %>%
+  kable(col.names = c("Actual", "Predicted", "P(spam)", "Subject"))
+```
+
+Some ham emails marked as spam came from a mailing list about spam filters, so they used a lot of spam words. Most of these were close calls. The spam that got through often had vague subjects, wasn't in English, or didn't sound like an ad.
+
+## Trying My Own Emails
+
+To check the model on new text, I wrote two short sample emails and ran them through the same cleaning steps. `extract_workflow()` pulls out the trained workflow which can predict on any data with the same columns.
+
+```{r}
+my_emails <- tibble(
+  id = c(-1L, -2L),
+  text = c(
+    "Hi team, the server patch is ready for review. Please test the new build before the release meeting on Thursday.",
+    "Congratulations! You have been selected for a limited time offer. Click here to claim your free money now."
+  )
+)
+
+my_words <- my_emails %>%
+  unnest_tokens(word, text) %>%
+  mutate(word = paste0("w_", word)) %>%
+  filter(word %in% names(model_data)) %>%
+  distinct(id, word)
+
+my_data <- model_data %>%
+  slice_head(n = 2) %>%
+  mutate(id = my_emails$id, across(starts_with("w_"), ~ 0))
+
+for (i in seq_len(nrow(my_words))) {
+  my_data[my_data$id == my_words$id[i], my_words$word[i]] <- 1
+}
+
+predict(extract_workflow(final_fit), my_data, type = "prob") %>%
+  transmute(
+    email = c("Work email about a server patch", "Prize offer"),
+    prob_spam = round(.pred_spam, 3)
+  ) %>%
+  kable(col.names = c("Sample email", "P(spam)"))
+```
+
+## Conclusions
+
+Most of the work in this project was preparing the data. I separated each email's header from its body, removed HTML, dropped stop words and numbers, and kept only words that appear in a useful share of emails. I then used tidymodels to split the data, tune a lasso logistic regression with cross-validation, and test it on emails it had never seen. It beat the always-ham baseline.
+
+There are some limits. This corpus is from the early 2000s and spam has changed a lot since then. The `easy_ham` folder is also easier than real inboxes since the corpus has a separate `hard_ham` folder of ham that looks more like spam. A next step would be to test the model on `hard_ham` and to add header features like `has_html` and the sender's domain to the recipe to see whether they improve it.
+
+#### AI Citation
+
+Anthropic. (2026). Claude Sonnet 5.5 [Large language model]. https://claude.ai. Accessed December 2026.
