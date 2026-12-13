@@ -1,0 +1,485 @@
+---
+title: "Red Flags in New York PPP Loans"
+subtitle: "DATA 607 Final Project"
+author: "Supriya P."
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## Introduction
+
+The Paycheck Protection Program (PPP) gave forgivable loans to small businesses during COVID-19. To qualify, a business had to be in operation on February 15, 2020. Lenders did not always check this.
+
+In this project I look for one red flag in New York PPP loans. A borrower is flagged when New York State records show the business was formed after February 15, 2020. A red flag is not proof of fraud. It is a reason to look closer.
+
+My questions are:
+
+1. How many New York PPP loans over $150,000 went to businesses formed after the cutoff?
+2. What did these borrowers report about their business age?
+3. Were flagged loans charged off more often than loans to other young businesses?
+
+## Data Sources
+
+- **SBA PPP loan data:** the public file of loans of $150,000 and more, from [data.sba.gov](https://data.sba.gov/dataset/ppp-foia). It has one row per loan.
+- **NY Department of State (DOS) business filings:** two datasets on [data.ny.gov](https://data.ny.gov), pulled with the Socrata API.
+  - [Corporations and Other Entities: All Filings](https://data.ny.gov/d/63wc-4exh) gives the date each business was formed.
+  - [Name Status History](https://data.ny.gov/d/ekwr-p59j) lists every name each entity has used.
+
+I used the All Filings dataset because it keeps dissolved businesses. The Active Corporations dataset only has businesses that are still active.
+
+```{r setup}
+library(tidyverse)
+library(httr)
+library(jsonlite)
+library(stringdist)
+library(knitr)
+library(scales)
+
+cutoff <- ymd("2020-02-15")
+dir.create("data", showWarnings = FALSE)
+```
+
+## Getting the Data
+
+### PPP loans
+
+The PPP file is about 450 MB. I kept the New York loans. 
+
+```{r ppp-load}
+ppp_file <- "data/public_150k_plus_240930.csv"
+ppp_url <- "https://data.sba.gov/sites/default/files/distribution/SBA-OCA-2022-07-001/public_150k_plus_240930.csv"
+
+if (!file.exists(ppp_file)) {
+  options(timeout = 1200)
+  download.file(ppp_url, ppp_file, mode = "wb")
+}
+
+ppp_ny <- read_csv(ppp_file, col_types = cols(.default = "c")) %>%
+  filter(BorrowerState == "NY") %>%
+  mutate(
+    loan_date = mdy(DateApproved),
+    amount = as.numeric(CurrentApprovalAmount)
+  )
+
+```
+
+There are 74,107 New York loans in the file.
+
+### NY Department of State filings
+
+The All Filings dataset has over 21 million rows. I only needed formation filings. These are certificates of incorporation, articles of organization, and applications of authority. An application of authority is filed when a business formed in another state registers in New York.
+
+The Socrata API returns at most 50,000 rows per request so I used a function that keeps requesting pages until there are no more rows. I limited the pull to businesses formed from 2018 through June 2021. This covers every loan date with room before the cutoff.
+
+```{r socrata-function}
+get_socrata <- function(dataset_id, select, where, page_size = 50000) {
+  url <- paste0("https://data.ny.gov/resource/", dataset_id, ".json")
+  pages <- list()
+  offset <- 0
+  repeat {
+    resp <- GET(url, query = list(
+      `$select` = select,
+      `$where` = where,
+      `$order` = ":id",
+      `$limit` = page_size,
+      `$offset` = format(offset, scientific = FALSE)
+    ))
+    stop_for_status(resp)
+    page <- fromJSON(content(resp, "text", encoding = "UTF-8"))
+    if (length(page) == 0) break
+    pages[[length(pages) + 1]] <- as_tibble(page)
+    offset <- offset + nrow(page)
+    if (nrow(page) < page_size) break
+  }
+  bind_rows(pages)
+}
+```
+
+```{r dos-pull}
+dos_file <- "data/dos_formations.rds"
+
+if (!file.exists(dos_file)) {
+  dos_raw <- get_socrata(
+    "63wc-4exh",
+    select = "corpid_num, corp_name, date_filed, documenttype, entitytype, for_inc_date, cnty_prin_ofc",
+    where = "documenttype in('CERTIFICATE OF INCORPORATION', 'ARTICLES OF ORGANIZATION', 'APPLICATION OF AUTHORITY') and date_filed between '2018-01-01' and '2021-06-30'"
+  )
+  saveRDS(dos_raw, dos_file)
+}
+
+dos_raw <- readRDS(dos_file)
+count(dos_raw, documenttype) %>% kable(col.names = c("Filing type", "Count"), format.args = list(big.mark = ","))
+```
+
+For businesses formed in another state, the filing date is when they registered in New York. The `for_inc_date` column has their original formation date so I used that when it was available.
+
+```{r dos-dates}
+dos <- dos_raw %>%
+  mutate(
+    formed = if_else(
+      documenttype == "APPLICATION OF AUTHORITY" & !is.na(for_inc_date),
+      mdy(for_inc_date),
+      as_date(ymd_hms(date_filed))
+    ),
+    county = str_sub(toupper(cnty_prin_ofc), 1, 10)
+  )
+```
+
+## Cleaning Business Names
+
+The two datasets have no shared ID. The only way to link them is by business name. The same business is often written differently. For example, "EASTLAND ASSOC. CORP" in the PPP data is "EASTLAND ASSOC CORP." in the DOS data.
+
+I used a function to standardize names. It makes everything uppercase and removes punctuation. It also shortens common endings, so "INCORPORATED" becomes "INC" and "LIMITED LIABILITY COMPANY" becomes "LLC."
+
+```{r clean-names}
+clean_name <- function(x) {
+  x %>%
+    toupper() %>%
+    iconv("latin1", "ASCII", sub = "") %>%
+    str_replace_all("&", " AND ") %>%
+    str_replace_all("[^A-Z0-9 ]", " ") %>%
+    str_squish() %>%
+    str_replace_all("\\bL L C\\b", "LLC") %>%
+    str_replace_all("\\bD P C\\b", "DPC") %>%
+    str_replace_all("\\bP C\\b", "PC") %>%
+    str_replace_all("\\bLIMITED LIABILITY COMPANY\\b", "LLC") %>%
+    str_replace_all("\\bINCORPORATED\\b", "INC") %>%
+    str_replace_all("\\bCORPORATION\\b", "CORP") %>%
+    str_replace_all("\\bCOMPANY\\b", "CO") %>%
+    str_replace_all("\\bLIMITED\\b", "LTD") %>%
+    str_remove("^THE ") %>%
+    str_squish()
+}
+
+# The type is the business type ending, grouped into a few kinds
+name_type <- function(x) {
+  case_when(
+    str_detect(x, "\\b(PC|PLLC|DPC)$") ~ "Professional",
+    str_detect(x, "\\bLLC$") ~ "LLC",
+    str_detect(x, "\\b(LP|LLP)$") ~ "Partnership",
+    str_detect(x, "\\b(INC|CORP|CO|LTD)$") ~ "Corporation",
+    TRUE ~ "None"
+  )
+}
+
+# The core name drops the business type ending and all spaces
+core_name <- function(x) {
+  x %>%
+    str_remove_all("\\b(INC|CORP|CO|LLC|LTD|PC|PLLC|DPC|LP|LLP)\\b") %>%
+    str_remove_all(" ")
+}
+
+ppp_ny <- ppp_ny %>%
+  mutate(
+    name_clean = clean_name(BorrowerName),
+    core = core_name(name_clean),
+    type = name_type(name_clean),
+    county = str_sub(toupper(ProjectCountyName), 1, 10)
+  )
+
+dos <- dos %>%
+  mutate(name_clean = clean_name(corp_name), core = core_name(name_clean), type = name_type(name_clean))
+
+tibble(
+  PPP = c("EASTLAND ASSOC. CORP", "S&F SUPPLIES, INC.", "EDWARD J. CUCCIA, P.C."),
+  Cleaned = clean_name(PPP)
+) %>% kable()
+```
+
+## Matching Loans to Business Filings
+
+### Exact matches
+
+First I joined the two datasets on the cleaned name. If more than one DOS entity had the same name, I kept the oldest one.
+
+```{r exact-match}
+exact <- ppp_ny %>%
+  inner_join(
+    dos %>% select(name_clean, corpid_num, dos_name = corp_name, formed),
+    by = "name_clean",
+    relationship = "many-to-many"
+  ) %>%
+  group_by(LoanNumber) %>%
+  slice_min(formed, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(match_type = "Exact")
+
+```
+
+### Fuzzy matches
+
+Some names still didn't match because of typos or a different ending. For the loans left over, I used fuzzy matching with the `stringdist` package. It measures how many characters you would need to change to turn one name into the other.
+
+Comparing every PPP name with every DOS name would take too long. I only compared names in the same county that start with the same three letters. I accepted a match when the core names were the same, or one character apart for longer names. The business type also had to agree. An "INC" in the PPP data could not match an "LLC" in the DOS data.
+
+```{r fuzzy-match}
+leftover <- ppp_ny %>%
+  filter(!LoanNumber %in% exact$LoanNumber, nchar(core) >= 8) %>%
+  mutate(block = str_sub(core, 1, 3))
+
+fuzzy <- leftover %>%
+  inner_join(
+    dos %>%
+      transmute(corpid_num, dos_name = corp_name, dos_core = core, dos_type = type,
+                formed, county, block = str_sub(core, 1, 3)),
+    by = c("block", "county"),
+    relationship = "many-to-many"
+  ) %>%
+  mutate(distance = stringdist(core, dos_core, method = "osa")) %>%
+  filter(distance == 0 | (distance == 1 & nchar(core) >= 12)) %>%
+  filter(type == dos_type | type == "None") %>%
+  group_by(LoanNumber) %>%
+  arrange(distance, formed) %>%
+  slice(1) %>%
+  ungroup() %>%
+  mutate(match_type = "Fuzzy")
+
+fuzzy %>%
+  select(BorrowerName, dos_name, distance) %>%
+  head(8) %>%
+  kable(col.names = c("PPP name", "DOS name", "Characters apart"))
+```
+
+```{r matched}
+matched <- bind_rows(exact, select(fuzzy, -block, -dos_core, -dos_type, -distance))
+```
+
+2,771 loans matched exactly and 205 more matched with fuzzy matching. That is 2,976 loans to businesses formed from 2018 to mid 2021.
+
+## Checking the Candidates
+
+137 matched loans went to a business formed after February 15, 2020. I didn't flag them yet. A new entity can share a name with an older business. For example, an older company may have formed a new LLC with almost the same name. The loan could have gone to the older one.
+
+To check, I searched the DOS Name Status History for each candidate name across all years. If a different entity had the same core name before the cutoff, I marked the candidate as cleared.
+
+```{r name-history}
+candidates <- matched %>% filter(formed > cutoff)
+
+# One search pattern per name, using the first word or first few words
+make_pattern <- function(name) {
+  words <- str_split(name, " ")[[1]]
+  words <- words[words != "AND"]
+  if (nchar(words[1]) >= 5) paste0(words[1], "%")
+  else paste0(paste(head(words, 3), collapse = "%"), "%")
+}
+
+hist_file <- "data/name_history.rds"
+
+if (!file.exists(hist_file)) {
+  patterns <- unique(map_chr(candidates$name_clean, make_pattern))
+  groups <- split(patterns, ceiling(seq_along(patterns) / 10))
+  name_history <- map_dfr(groups, function(p) {
+    where <- paste0("upper(corp_name) like '", str_replace_all(p, "'", "''"), "'", collapse = " OR ")
+    get_socrata("ekwr-p59j", select = "corpid_num, corp_name, date_filed", where = paste0("(", where, ")"))
+  })
+  saveRDS(name_history, hist_file)
+}
+
+name_history <- readRDS(hist_file) %>%
+  mutate(core = core_name(clean_name(corp_name)), first_used = as_date(ymd_hms(date_filed))) %>%
+  group_by(corpid_num, core) %>%
+  summarise(first_used = min(first_used), .groups = "drop")
+
+older_entity <- candidates %>%
+  select(LoanNumber, corpid_num, core) %>%
+  inner_join(name_history %>% rename(other_id = corpid_num), by = "core", relationship = "many-to-many") %>%
+  filter(other_id != corpid_num, first_used <= cutoff) %>%
+  distinct(LoanNumber)
+
+candidates <- candidates %>%
+  mutate(
+    result = case_when(
+      LoanNumber %in% older_entity$LoanNumber ~ "Cleared: older entity with same name",
+      formed > loan_date ~ "Review: formed after the loan was approved",
+      TRUE ~ "Red flag"
+    )
+  )
+
+count(candidates, match_type, result) %>%
+  pivot_wider(names_from = match_type, values_from = n, values_fill = 0) %>%
+  kable(col.names = c("Result", "Exact", "Fuzzy"))
+```
+
+Most fuzzy candidates were cleared. Their names were close to a different, older business. This shows why the check matters.
+
+Some businesses were formed after their loan was approved. A business can't borrow before it exists. These are more likely a different business with the same name. I set them aside for review instead of counting them.
+
+```{r red-flags}
+red_flags <- candidates %>% filter(result == "Red flag")
+```
+
+## Results
+
+### How many loans were flagged?
+
+```{r funnel}
+tibble(
+  Step = c("New York PPP loans ($150k and over)",
+           "Matched to a DOS business formed 2018 to mid 2021",
+           "Business formed after Feb 15, 2020",
+           "Red flags after checking name history"),
+  Loans = c(nrow(ppp_ny), nrow(matched), nrow(candidates), nrow(red_flags))
+) %>% kable(format.args = list(big.mark = ","))
+```
+
+76 loans to 69 businesses were red flags. Together they were approved for $56,083,895.
+
+```{r formation-chart}
+matched %>%
+  mutate(
+    month = floor_date(formed, "month"),
+    group = if_else(LoanNumber %in% red_flags$LoanNumber, "Red flag", "Not flagged")
+  ) %>%
+  filter(formed >= ymd("2018-01-01"), !(formed > cutoff & group == "Not flagged")) %>%
+  ggplot(aes(month, fill = group)) +
+  geom_bar() +
+  geom_vline(xintercept = cutoff, linetype = "dashed") +
+  annotate("text", x = cutoff, y = Inf, label = "Feb 15, 2020 cutoff", vjust = 1.5, hjust = 1.05, size = 3.5) +
+  labs(
+    title = "When matched PPP borrowers were formed",
+    subtitle = "New York loans of $150,000 and more",
+    x = "Month formed (NY Department of State)",
+    y = "Loans",
+    fill = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+```
+
+Loans after the cutoff are only shown if they are red flags. Cleared candidates and those set aside for review are left out. The chart also leaves out a few businesses from other states that were formed before 2018 and registered in New York later.
+
+### Reported business age
+
+The PPP application asked borrowers how long their business had been operating. 66 of the 76 red-flag loans reported the business as more than 2 years old. State records indicate these businesses were formed after February 15, 2020. Their reported age and their formation date cannot both be true. Each case would need further investigation to confirm which is correct.
+
+```{r age-chart}
+red_flags %>%
+  count(BusinessAgeDescription) %>%
+  ggplot(aes(n, reorder(BusinessAgeDescription, n))) +
+  geom_col() +
+  geom_text(aes(label = n), hjust = -0.3) +
+  labs(
+    title = "Business age reported by red-flag borrowers",
+    x = "Loans",
+    y = NULL
+  ) +
+  theme_minimal()
+```
+
+### Largest red-flag loans
+
+```{r top-flags}
+red_flags %>%
+  arrange(desc(amount)) %>%
+  transmute(
+    Borrower = BorrowerName,
+    `Formed` = formed,
+    `Loan approved` = loan_date,
+    `Reported age` = BusinessAgeDescription,
+    Amount = dollar(amount),
+    Status = LoanStatus
+  ) %>%
+  head(10) %>%
+  kable()
+```
+
+### Were the loans forgiven?
+
+The PPP data lists each loan's status. "Paid in Full" means the loan is closed but the status doesn't say whether it was repaid or forgiven. The ForgivenessAmount column shows which loans were forgiven. "Exemption 4" means the SBA withheld the status.
+
+```{r forgiveness}
+red_flags %>%
+  mutate(forgiven = as.numeric(ForgivenessAmount)) %>%
+  group_by(LoanStatus) %>%
+  summarise(
+    Loans = n(),
+    `Got forgiveness` = sum(forgiven > 0, na.rm = TRUE),
+    `Amount forgiven` = dollar(sum(forgiven, na.rm = TRUE))
+  ) %>%
+  rename(Status = LoanStatus) %>%
+  kable(align = c("l", "r", "r", "r"))
+```
+
+51 of the 76 red-flag loans were forgiven. Together that is about \$36.3 million. 48 of these were "Paid in Full" loans. 16 loans were charged off. Only 2 of those got partial forgiveness.
+
+## Statistical Test
+
+Were red-flag loans charged off more often? A charged-off loan was not fully repaid or forgiven. The lender stopped trying to collect it.
+
+New businesses may fail more often. I didn't want to compare red flags with all loans. Instead I compared them with loans to other young businesses. These are matched borrowers formed from 2018 up to the cutoff.
+
+- **Null hypothesis:** the charge-off rate is the same for both groups.
+- **Alternative hypothesis:** the charge-off rate is different.
+
+```{r chi-data}
+test_data <- matched %>%
+  filter(between(formed, ymd("2018-01-01"), cutoff) | LoanNumber %in% red_flags$LoanNumber) %>%
+  mutate(
+    group = if_else(LoanNumber %in% red_flags$LoanNumber, "Red flag", "Formed 2018 to cutoff"),
+    charged_off = if_else(LoanStatus == "Charged Off", "Charged off", "Not charged off")
+  )
+
+chi_table <- table(test_data$group, test_data$charged_off)
+chi_table
+
+prop.table(chi_table, 1) %>% round(3)
+```
+
+```{r chi-test}
+chi_result <- chisq.test(chi_table)
+chi_result
+chi_result$expected
+```
+
+```{r fisher}
+# Fisher's exact test as a check, since the red flag group is small
+fisher.test(chi_table)
+```
+
+```{r chi-chart}
+test_data %>%
+  count(group, charged_off) %>%
+  group_by(group) %>%
+  mutate(pct = n / sum(n)) %>%
+  filter(charged_off == "Charged off") %>%
+  ggplot(aes(group, pct)) +
+  geom_col(width = 0.5) +
+  geom_text(aes(label = percent(pct, accuracy = 0.1)), vjust = -0.5) +
+  scale_y_continuous(labels = percent, limits = c(0, NA)) +
+  labs(title = "Share of loans charged off", x = NULL, y = NULL) +
+  theme_minimal()
+```
+
+The charge-off rate was 21.1% for red-flag loans and 9.7% for loans to other young businesses. The p-value is 0.0024. This is below 0.05. I reject the null hypothesis. Fisher's exact test agrees (p = 0.0032).
+
+## Conclusions
+
+I found 76 New York PPP loans over \$150,000 that went to businesses formed after the February 15, 2020 cutoff. They totaled \$56,083,895. 87% of these loans said the business was more than 2 years old. State records disagree.
+
+Red-flag loans were charged off at more than twice the rate of loans to other young businesses. This difference was statistically significant. It fits with the idea that the flag points to real risk - but doesn't prove it.
+
+Checking name history mattered. Without that check, I would have flagged 42 more loans that shared a name with an older business.
+
+A next step would be to pull all DOS filings, not only those from 2018 on. That would let me match more loans and improve the quality of the leads. The same method could also be used on the loans under \$150,000. 
+
+## Limitations
+
+- **Name matching is not perfect.** There is no shared ID between the two datasets. Some red flags may be a different business with the same name. Some true red flags were likely missed because the names were too different to match.
+- **Only businesses formed 2018 to mid 2021.** Businesses formed earlier are not in my DOS pull. A loan that didn't match could be an older business or a business not registered in New York.
+- **Sole proprietors are not in the DOS data.** They don't file with the state.
+- **A new entity can be legitimate.** An existing business may have reorganized as a new LLC or corporation. That can still meet the rules. A successor business that bought an existing business's assets could also be a legitimate canditate for PPP according to SBA rules.
+- **Only loans of $150,000 and over.** Smaller loans are in separate files and were not included.
+- **Some loan statuses are hidden.** The SBA withheld the status of some loans and lists them as "Exemption 4." I counted them as not charged off.
+- **A red flag is not proof of fraud.**
+
+## AI Citation
+
+Anthropic. (2026). *Claude* (Claude Sonnet 5.5) [Large language model]. https://claude.ai
+
+I used Claude to help write and debug the R code, check results, and edit the text.
